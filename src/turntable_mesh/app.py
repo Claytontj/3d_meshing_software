@@ -22,6 +22,185 @@ from .pipeline import (
 )
 
 
+class CropSelector(tk.Toplevel):
+    """Interactive crop rectangle for the first frame of the selected video."""
+
+    def __init__(
+        self,
+        master: tk.Misc,
+        image: np.ndarray,
+        initial_crop: tuple[int, int, int, int],
+    ) -> None:
+        super().__init__(master)
+        self.title("Choose video crop")
+        self.transient(master)
+        self.grab_set()
+        self.result: tuple[int, int, int, int] | None = None
+        self.image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+        self.image_height, self.image_width = self.image.shape[:2]
+        x, y, width, height = initial_crop
+        if width <= 0 or height <= 0:
+            x, y, width, height = 0, 0, self.image_width, self.image_height
+        self.crop = [
+            max(0, min(x, self.image_width - 2)),
+            max(0, min(y, self.image_height - 2)),
+            max(2, min(width, self.image_width)),
+            max(2, min(height, self.image_height)),
+        ]
+        self._keep_crop_in_bounds()
+        self.drag_edges: set[str] = set()
+        self.drag_start = (0, 0)
+        self.start_crop = self.crop[:]
+        self.preview: ImageTk.PhotoImage | None = None
+        self.preview_scale = 1.0
+        self.preview_origin = (0, 0)
+
+        ttk.Label(
+            self,
+            text="Drag the red borders or corner handles. Everything inside the rectangle is kept.",
+        ).pack(fill="x", padx=8, pady=(8, 4))
+        self.canvas = tk.Canvas(self, width=900, height=620, bg="#202020", highlightthickness=0)
+        self.canvas.pack(fill="both", expand=True, padx=8, pady=4)
+        self.canvas.bind("<Configure>", lambda _event: self._render())
+        self.canvas.bind("<Button-1>", self._begin_drag)
+        self.canvas.bind("<B1-Motion>", self._drag)
+        self.canvas.bind("<ButtonRelease-1>", lambda _event: self._finish_drag())
+
+        buttons = ttk.Frame(self)
+        buttons.pack(fill="x", padx=8, pady=8)
+        ttk.Button(buttons, text="Use full frame", command=self._full_frame).pack(side="left")
+        ttk.Button(buttons, text="Cancel", command=self.destroy).pack(side="right", padx=(4, 0))
+        ttk.Button(buttons, text="Apply crop", command=self._apply).pack(side="right")
+        self.geometry("980x760")
+        self._render()
+
+    def _keep_crop_in_bounds(self) -> None:
+        x, y, width, height = self.crop
+        width = max(2, min(width, self.image_width))
+        height = max(2, min(height, self.image_height))
+        x = max(0, min(x, self.image_width - width))
+        y = max(0, min(y, self.image_height - height))
+        self.crop = [x, y, width, height]
+
+    def _canvas_crop(self) -> tuple[float, float, float, float]:
+        x, y, width, height = self.crop
+        origin_x, origin_y = self.preview_origin
+        return (
+            origin_x + x * self.preview_scale,
+            origin_y + y * self.preview_scale,
+            origin_x + (x + width) * self.preview_scale,
+            origin_y + (y + height) * self.preview_scale,
+        )
+
+    def _render(self) -> None:
+        canvas_width = max(1, self.canvas.winfo_width())
+        canvas_height = max(1, self.canvas.winfo_height())
+        self.preview_scale = min(
+            canvas_width / self.image_width, canvas_height / self.image_height, 1.0
+        )
+        shown_width = max(1, round(self.image_width * self.preview_scale))
+        shown_height = max(1, round(self.image_height * self.preview_scale))
+        display = self.image.copy()
+        left, top, right, bottom = self.crop[0], self.crop[1], self.crop[0] + self.crop[2], self.crop[1] + self.crop[3]
+        outside = np.ones((self.image_height, self.image_width), dtype=bool)
+        outside[top:bottom, left:right] = False
+        display[outside] = (display[outside] * 0.35).astype(np.uint8)
+        resized = Image.fromarray(display).resize((shown_width, shown_height), Image.Resampling.BILINEAR)
+        self.preview = ImageTk.PhotoImage(resized)
+        self.preview_origin = (
+            (canvas_width - shown_width) // 2,
+            (canvas_height - shown_height) // 2,
+        )
+        self.canvas.delete("all")
+        self.canvas.create_image(*self.preview_origin, image=self.preview, anchor="nw")
+        crop_left, crop_top, crop_right, crop_bottom = self._canvas_crop()
+        self.canvas.create_rectangle(
+            crop_left, crop_top, crop_right, crop_bottom, outline="#ff3030", width=3
+        )
+        handle_size = 7
+        for handle_x, handle_y in (
+            (crop_left, crop_top),
+            (crop_right, crop_top),
+            (crop_left, crop_bottom),
+            (crop_right, crop_bottom),
+            ((crop_left + crop_right) / 2, crop_top),
+            ((crop_left + crop_right) / 2, crop_bottom),
+            (crop_left, (crop_top + crop_bottom) / 2),
+            (crop_right, (crop_top + crop_bottom) / 2),
+        ):
+            self.canvas.create_rectangle(
+                handle_x - handle_size,
+                handle_y - handle_size,
+                handle_x + handle_size,
+                handle_y + handle_size,
+                fill="#ffffff",
+                outline="#ff3030",
+            )
+
+    def _image_point(self, event: tk.Event) -> tuple[int, int]:
+        origin_x, origin_y = self.preview_origin
+        x = round((event.x - origin_x) / self.preview_scale)
+        y = round((event.y - origin_y) / self.preview_scale)
+        return (
+            max(0, min(self.image_width - 1, x)),
+            max(0, min(self.image_height - 1, y)),
+        )
+
+    def _begin_drag(self, event: tk.Event) -> None:
+        x, y = self._image_point(event)
+        crop_x, crop_y, width, height = self.crop
+        crop_right, crop_bottom = crop_x + width, crop_y + height
+        tolerance = max(8, round(12 / self.preview_scale))
+        self.drag_edges = set()
+        if abs(x - crop_x) <= tolerance:
+            self.drag_edges.add("left")
+        elif abs(x - crop_right) <= tolerance:
+            self.drag_edges.add("right")
+        if abs(y - crop_y) <= tolerance:
+            self.drag_edges.add("top")
+        elif abs(y - crop_bottom) <= tolerance:
+            self.drag_edges.add("bottom")
+        if not self.drag_edges and crop_x <= x <= crop_right and crop_y <= y <= crop_bottom:
+            self.drag_edges.add("move")
+        self.drag_start = (x, y)
+        self.start_crop = self.crop[:]
+
+    def _drag(self, event: tk.Event) -> None:
+        if not self.drag_edges:
+            return
+        x, y = self._image_point(event)
+        start_x, start_y, start_width, start_height = self.start_crop
+        start_right, start_bottom = start_x + start_width, start_y + start_height
+        if "move" in self.drag_edges:
+            delta_x = x - self.drag_start[0]
+            delta_y = y - self.drag_start[1]
+            self.crop = [start_x + delta_x, start_y + delta_y, start_width, start_height]
+        else:
+            new_left = x if "left" in self.drag_edges else start_x
+            new_right = x if "right" in self.drag_edges else start_right
+            new_top = y if "top" in self.drag_edges else start_y
+            new_bottom = y if "bottom" in self.drag_edges else start_bottom
+            if new_right - new_left >= 2:
+                self.crop[0] = new_left
+                self.crop[2] = new_right - new_left
+            if new_bottom - new_top >= 2:
+                self.crop[1] = new_top
+                self.crop[3] = new_bottom - new_top
+        self._keep_crop_in_bounds()
+        self._render()
+
+    def _finish_drag(self) -> None:
+        self.drag_edges = set()
+
+    def _full_frame(self) -> None:
+        self.crop = [0, 0, self.image_width, self.image_height]
+        self._render()
+
+    def _apply(self) -> None:
+        self.result = (self.crop[0], self.crop[1], self.crop[2], self.crop[3])
+        self.destroy()
+
+
 class MeshApp(tk.Tk):
     def __init__(self, config_path: Path) -> None:
         super().__init__()
@@ -75,6 +254,7 @@ class MeshApp(tk.Tk):
             ttk.Entry(settings, textvariable=variable, width=7).grid(row=3, column=column, sticky="w")
         ttk.Label(settings, text="Max dimension").grid(row=2, column=6, sticky="e")
         ttk.Entry(settings, textvariable=self.max_var, width=8).grid(row=3, column=6, sticky="w")
+        ttk.Button(settings, text="Choose crop...", command=self._choose_crop).grid(row=2, column=8, padx=4)
         ttk.Label(settings, text="COLMAP").grid(row=4, column=0, sticky="w")
         ttk.Entry(settings, textvariable=self.colmap_var).grid(row=4, column=1, columnspan=8, sticky="ew", padx=4)
         ttk.Label(settings, text="Output").grid(row=5, column=0, sticky="w")
@@ -191,6 +371,38 @@ class MeshApp(tk.Tk):
         if path:
             self.background_var.set(path)
 
+    def _choose_crop(self) -> None:
+        if self.busy:
+            return
+        video_text = self.video_var.get().strip()
+        if not video_text:
+            messagebox.showinfo("Choose video", "Choose a video before selecting its crop.")
+            return
+        video_path = Path(video_text)
+        if not video_path.is_file():
+            messagebox.showerror("Crop", f"Video not found: {video_path}")
+            return
+        try:
+            crop = tuple(int(value.get()) for value in self.crop_vars)
+        except ValueError:
+            messagebox.showerror("Crop", "Crop values must be whole numbers.")
+            return
+        capture = cv2.VideoCapture(str(video_path))
+        try:
+            ok, image = capture.read()
+        finally:
+            capture.release()
+        if not ok or image is None:
+            messagebox.showerror("Crop", "Could not read the first video frame.")
+            return
+        dialog = CropSelector(self, image, crop)  # type: ignore[arg-type]
+        self.wait_window(dialog)
+        if dialog.result is not None:
+            for variable, value in zip(self.crop_vars, dialog.result, strict=True):
+                variable.set(str(value))
+            self._log(f"Crop selected: x={dialog.result[0]}, y={dialog.result[1]}, "
+                      f"width={dialog.result[2]}, height={dialog.result[3]}")
+
     def _save_settings(self) -> None:
         try:
             config = self._settings()
@@ -235,7 +447,14 @@ class MeshApp(tk.Tk):
             try:
                 workspace = new_workspace(config)
                 frames = extract_frames(config, workspace, self._log_from_worker)
-                masks = prepare_object_masks(frames, workspace, self._log_from_worker, config.background_image)
+                masks = prepare_object_masks(
+                    frames,
+                    workspace,
+                    self._log_from_worker,
+                    config.background_image,
+                    config.crop,
+                    config.max_image_dimension,
+                )
                 self.events.put(("prepared", (workspace, frames, masks)))
             except Exception as error:
                 self.events.put(("error", error))

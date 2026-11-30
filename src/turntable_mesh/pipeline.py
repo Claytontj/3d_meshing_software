@@ -13,6 +13,26 @@ from .config import Config
 Log = Callable[[str], None]
 
 
+def _crop_and_resize(
+    image: np.ndarray,
+    crop: tuple[int, int, int, int],
+    max_image_dimension: int,
+    source_name: str,
+) -> np.ndarray:
+    """Apply the configured crop and maximum dimension to one image."""
+    source_height, source_width = image.shape[:2]
+    x, y, width, height = crop
+    if width == height == 0:
+        x, y, width, height = 0, 0, source_width, source_height
+    if x + width > source_width or y + height > source_height:
+        raise ValueError(f"Crop extends outside {source_name}.")
+    image = image[y:y + height, x:x + width]
+    scale = min(1.0, max_image_dimension / max(image.shape[:2]))
+    if scale < 1.0:
+        image = cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    return image
+
+
 def new_workspace(config: Config) -> Path:
     config.output_folder.mkdir(parents=True, exist_ok=True)
     workspace = config.output_folder / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
@@ -47,16 +67,9 @@ def extract_frames(config: Config, workspace: Path, log: Log) -> list[Path]:
             if seconds + 1e-8 < next_sample:
                 continue
             next_sample += 1.0 / config.frame_sampling_rate
-            source_height, source_width = frame.shape[:2]
-            x, y, width, height = config.crop
-            if width == height == 0:
-                x, y, width, height = 0, 0, source_width, source_height
-            if x + width > source_width or y + height > source_height:
-                raise ValueError("Crop extends outside the video frame.")
-            frame = frame[y:y + height, x:x + width]
-            scale = min(1.0, config.max_image_dimension / max(frame.shape[:2]))
-            if scale < 1.0:
-                frame = cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+            frame = _crop_and_resize(
+                frame, config.crop, config.max_image_dimension, "the video frame"
+            )
             destination = frame_dir / f"frame_{len(selected) + 1:06d}.png"
             if not cv2.imwrite(str(destination), frame):
                 raise OSError(f"Could not write {destination}")
@@ -69,11 +82,19 @@ def extract_frames(config: Config, workspace: Path, log: Log) -> list[Path]:
     return selected
 
 
-def _load_background_reference(path: Path, shape: tuple[int, int]) -> np.ndarray:
-    """Load a reference image and resize it to the extracted-frame dimensions."""
+def _load_background_reference(
+    path: Path,
+    shape: tuple[int, int],
+    crop: tuple[int, int, int, int],
+    max_image_dimension: int,
+) -> np.ndarray:
+    """Apply the video crop and resize to an empty-background reference image."""
     reference = cv2.imread(str(path))
     if reference is None:
         raise RuntimeError(f"Cannot read empty-background image: {path}")
+    reference = _crop_and_resize(
+        reference, crop, max_image_dimension, "the empty-background image"
+    )
     height, width = shape
     reference_height, reference_width = reference.shape[:2]
     if abs(width / height - reference_width / reference_height) > 0.01:
@@ -118,6 +139,8 @@ def prepare_object_masks(
     workspace: Path,
     log: Log,
     background_image: Path | None = None,
+    crop: tuple[int, int, int, int] = (0, 0, 0, 0),
+    max_image_dimension: int = 1600,
 ) -> list[Path]:
     """Create editable initial foreground masks with optional background subtraction."""
     mask_dir = workspace / "masks"
@@ -135,7 +158,9 @@ def prepare_object_masks(
         if background_image is not None and reference is None:
             if not background_image.is_file():
                 raise FileNotFoundError(f"Empty-background image not found: {background_image}")
-            reference = _load_background_reference(background_image, (height, width))
+            reference = _load_background_reference(
+                background_image, (height, width), crop, max_image_dimension
+            )
             log(f"Using empty-background reference: {background_image}")
         grabcut = np.zeros((height, width), dtype=np.uint8)
         rectangle = (margin_x, margin_y, width - 2 * margin_x, height - 2 * margin_y)

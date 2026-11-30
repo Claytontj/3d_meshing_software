@@ -5,10 +5,19 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from turntable_mesh.pipeline import prepare_object_masks
+from turntable_mesh.pipeline import _crop_and_resize, prepare_object_masks
 
 
 class BackgroundMaskTests(unittest.TestCase):
+    def test_crop_and_resize_is_reusable_for_video_and_reference_images(self):
+        image = np.zeros((100, 160, 3), dtype=np.uint8)
+        image[20:80, 30:130] = 200
+
+        result = _crop_and_resize(image, (30, 20, 100, 60), 50, "test image")
+
+        self.assertEqual(result.shape, (30, 50, 3))
+        self.assertEqual(int(result[15, 25, 0]), 200)
+
     def test_empty_background_reference_removes_static_background(self):
         with tempfile.TemporaryDirectory(prefix="test_masks_", dir=Path.cwd()) as folder:
             root = Path(folder)
