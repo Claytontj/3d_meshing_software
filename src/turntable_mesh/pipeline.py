@@ -4,6 +4,7 @@ import subprocess
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
+import struct
 
 import cv2
 import numpy as np
@@ -11,6 +12,122 @@ import numpy as np
 from .config import Config
 
 Log = Callable[[str], None]
+
+
+def _count_ply_elements(path: Path) -> dict[str, int] | None:
+    """Read vertex/face counts from an ASCII or binary PLY header."""
+    if not path.is_file():
+        return None
+    try:
+        header = path.read_bytes()[:1_000_000]
+    except OSError:
+        return None
+    if not header.startswith(b"ply\n") and not header.startswith(b"ply\r\n"):
+        return None
+    counts: dict[str, int] = {}
+    for raw_line in header.splitlines():
+        fields = raw_line.decode("ascii", errors="ignore").split()
+        if len(fields) == 3 and fields[0] == "element":
+            try:
+                counts[fields[1]] = int(fields[2])
+            except ValueError:
+                continue
+        if fields and fields[0] == "end_header":
+            return counts
+    return None
+
+
+def _count_colmap_points(model: Path | None) -> int | None:
+    """Read the number of reconstructed sparse points from a COLMAP model."""
+    if model is None:
+        return None
+    binary = model / "points3D.bin"
+    if binary.is_file():
+        try:
+            with binary.open("rb") as source:
+                value = source.read(8)
+            return struct.unpack("<Q", value)[0] if len(value) == 8 else None
+        except (OSError, struct.error):
+            return None
+    text = model / "points3D.txt"
+    if text.is_file():
+        try:
+            return sum(
+                1
+                for line in text.read_text(encoding="utf-8", errors="replace").splitlines()
+                if line.strip() and not line.lstrip().startswith("#")
+            )
+        except OSError:
+            return None
+    return None
+
+
+def _mask_coverage(masks: list[Path]) -> tuple[float, float, float, int] | None:
+    """Return minimum, average, maximum foreground coverage and bad-mask count."""
+    coverages: list[float] = []
+    bad_masks = 0
+    for path in masks:
+        mask = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+        if mask is None or mask.size == 0:
+            bad_masks += 1
+            continue
+        coverage = float(np.count_nonzero(mask)) / float(mask.size)
+        coverages.append(coverage)
+        if coverage <= 0.001 or coverage >= 0.99:
+            bad_masks += 1
+    if not coverages:
+        return None
+    return min(coverages), sum(coverages) / len(coverages), max(coverages), bad_masks
+
+
+def write_diagnostics_report(
+    workspace: Path,
+    frames: list[Path],
+    masks: list[Path],
+    status: str,
+    sparse_model: Path | None = None,
+    fused: Path | None = None,
+    mesh: Path | None = None,
+) -> Path:
+    """Write a human-readable report for mask and reconstruction health."""
+    coverage = _mask_coverage(masks)
+    sparse_points = _count_colmap_points(sparse_model)
+    fused_counts = _count_ply_elements(fused) if fused else None
+    mesh_counts = _count_ply_elements(mesh) if mesh else None
+    lines = [
+        "TurntableMesh diagnostics",
+        "=========================",
+        f"Status: {status}",
+        f"Frames: {len(frames)}",
+        f"Masks: {len(masks)}",
+    ]
+    if coverage is None:
+        lines.append("Mask foreground coverage: unavailable")
+    else:
+        minimum, average, maximum, bad_masks = coverage
+        lines.extend([
+            f"Mask foreground coverage: min={minimum:.2%}, average={average:.2%}, max={maximum:.2%}",
+            f"Masks with near-empty or near-full coverage: {bad_masks}",
+        ])
+    lines.extend([
+        f"Sparse model: {sparse_model if sparse_model else 'not created'}",
+        f"Sparse 3D points: {sparse_points if sparse_points is not None else 'unavailable'}",
+        f"Fused point cloud: {fused if fused else 'not created'}",
+        f"Fused vertices: {fused_counts.get('vertex', 'unavailable') if fused_counts else 'unavailable'}",
+        f"Fused faces: {fused_counts.get('face', 'unavailable') if fused_counts else 'unavailable'}",
+        f"Final mesh: {mesh if mesh else 'not created'}",
+        f"Final mesh vertices: {mesh_counts.get('vertex', 'unavailable') if mesh_counts else 'unavailable'}",
+        f"Final mesh faces: {mesh_counts.get('face', 'unavailable') if mesh_counts else 'unavailable'}",
+        "",
+        "Interpretation:",
+        "- Very low mask coverage means the object was probably erased by masking.",
+        "- Zero sparse points usually means the object lacks trackable visual features or frame overlap.",
+        "- Sparse points but zero fused vertices usually indicates a dense stereo, mask alignment, or GPU-stage problem.",
+        "- Fused vertices but zero final faces indicates the meshing stage could not create a surface.",
+    ])
+    destination = workspace / "diagnostics_report.txt"
+    destination.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return destination
 
 
 def _crop_and_resize(
@@ -254,31 +371,59 @@ def run_colmap(frames: list[Path], masks: list[Path], config: Config, workspace:
     image_dir = workspace / "images"
     sparse = workspace / "sparse"
     dense = workspace / "dense"
-    sparse.mkdir()
-    dense.mkdir()
-    _colmap(config, workspace, log, "feature_extractor", "--database_path", str(database),
-            "--image_path", str(image_dir), "--ImageReader.mask_path", str(workspace / "masks"),
-            "--ImageReader.camera_model", "SIMPLE_PINHOLE", "--ImageReader.single_camera", "1")
-    _colmap(config, workspace, log, "exhaustive_matcher", "--database_path", str(database))
-    _colmap(config, workspace, log, "mapper", "--database_path", str(database),
-            "--image_path", str(image_dir), "--output_path", str(sparse))
-    models = sorted((path for path in sparse.iterdir() if path.is_dir()), key=lambda item: int(item.name) if item.name.isdigit() else -1)
-    if not models:
-        raise RuntimeError("COLMAP did not create a sparse model; check the masks and video overlap.")
-    model = models[0]
-    _colmap(config, workspace, log, "image_undistorter", "--image_path", str(image_dir),
-            "--input_path", str(model), "--output_path", str(dense), "--output_type", "COLMAP")
-    dense_masks = _prepare_dense_masks(frames, masks, dense)
-    _colmap(config, workspace, log, "patch_match_stereo", "--workspace_path", str(dense),
-            "--workspace_format", "COLMAP")
-    fused = workspace / "object_fused.ply"
-    _colmap(config, workspace, log, "stereo_fusion", "--workspace_path", str(dense),
-            "--workspace_format", "COLMAP", "--input_type", "geometric",
-            "--StereoFusion.mask_path", str(dense_masks), "--output_path", str(fused))
-    mesh = workspace / "object_mesh.ply"
-    _colmap(config, workspace, log, "poisson_mesher", "--input_path", str(fused),
-            "--output_path", str(mesh))
-    return mesh
+    model: Path | None = None
+    fused: Path | None = None
+    mesh: Path | None = None
+    report = write_diagnostics_report(workspace, frames, masks, "Masks prepared; COLMAP not started")
+    try:
+        sparse.mkdir()
+        dense.mkdir()
+        _colmap(config, workspace, log, "feature_extractor", "--database_path", str(database),
+                "--image_path", str(image_dir), "--ImageReader.mask_path", str(workspace / "masks"),
+                "--ImageReader.camera_model", "SIMPLE_PINHOLE", "--ImageReader.single_camera", "1")
+        _colmap(config, workspace, log, "exhaustive_matcher", "--database_path", str(database))
+        _colmap(config, workspace, log, "mapper", "--database_path", str(database),
+                "--image_path", str(image_dir), "--output_path", str(sparse))
+        models = sorted((path for path in sparse.iterdir() if path.is_dir()), key=lambda item: int(item.name) if item.name.isdigit() else -1)
+        if not models:
+            raise RuntimeError("COLMAP did not create a sparse model; check the masks and video overlap.")
+        model = models[0]
+        report = write_diagnostics_report(
+            workspace, frames, masks, "Sparse model created", model, fused, mesh
+        )
+        _colmap(config, workspace, log, "image_undistorter", "--image_path", str(image_dir),
+                "--input_path", str(model), "--output_path", str(dense), "--output_type", "COLMAP")
+        dense_masks = _prepare_dense_masks(frames, masks, dense)
+        _colmap(config, workspace, log, "patch_match_stereo", "--workspace_path", str(dense),
+                "--workspace_format", "COLMAP")
+        fused = workspace / "object_fused.ply"
+        _colmap(config, workspace, log, "stereo_fusion", "--workspace_path", str(dense),
+                "--workspace_format", "COLMAP", "--input_type", "geometric",
+                "--StereoFusion.mask_path", str(dense_masks), "--output_path", str(fused))
+        report = write_diagnostics_report(
+            workspace, frames, masks, "Fused point cloud created", model, fused, mesh
+        )
+        mesh = workspace / "object_mesh.ply"
+        _colmap(config, workspace, log, "poisson_mesher", "--input_path", str(fused),
+                "--output_path", str(mesh))
+        mesh_counts = _count_ply_elements(mesh)
+        if mesh_counts is not None and (
+            mesh_counts.get("vertex", 0) <= 0 or mesh_counts.get("face", 0) <= 0
+        ):
+            raise RuntimeError(
+                "COLMAP created an empty final mesh; see diagnostics_report.txt and colmap_output.log."
+            )
+        report = write_diagnostics_report(
+            workspace, frames, masks, "Completed", model, fused, mesh
+        )
+        log(f"Diagnostics report saved: {report}")
+        return mesh
+    except Exception as error:
+        report = write_diagnostics_report(
+            workspace, frames, masks, f"FAILED: {error}", model, fused, mesh
+        )
+        log(f"Diagnostics report saved: {report}")
+        raise
 
 
 def collect_mesh_output(mesh: Path, log: Log) -> Path:

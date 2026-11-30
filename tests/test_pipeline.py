@@ -5,10 +5,40 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from turntable_mesh.pipeline import _crop_and_resize, prepare_object_masks
+from turntable_mesh.pipeline import (
+    _count_ply_elements,
+    _crop_and_resize,
+    prepare_object_masks,
+    write_diagnostics_report,
+)
 
 
 class BackgroundMaskTests(unittest.TestCase):
+    def test_diagnostics_report_contains_mask_and_ply_counts(self):
+        with tempfile.TemporaryDirectory(prefix="test_diagnostics_", dir=Path.cwd()) as folder:
+            root = Path(folder)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            frame = root / "frame.png"
+            mask = root / "frame.png.png"
+            cv2.imwrite(str(frame), np.zeros((10, 10, 3), dtype=np.uint8))
+            cv2.imwrite(str(mask), np.full((10, 10), 255, dtype=np.uint8))
+            fused = root / "fused.ply"
+            fused.write_text(
+                "ply\nformat ascii 1.0\nelement vertex 12\nelement face 8\nend_header\n",
+                encoding="ascii",
+            )
+
+            report = write_diagnostics_report(
+                workspace, [frame], [mask], "Fused point cloud created", fused=fused
+            )
+
+            self.assertEqual(_count_ply_elements(fused), {"vertex": 12, "face": 8})
+            contents = report.read_text(encoding="utf-8")
+            self.assertIn("Mask foreground coverage: min=100.00%", contents)
+            self.assertIn("Fused vertices: 12", contents)
+            self.assertIn("Fused faces: 8", contents)
+
     def test_crop_and_resize_is_reusable_for_video_and_reference_images(self):
         image = np.zeros((100, 160, 3), dtype=np.uint8)
         image[20:80, 30:130] = 200
