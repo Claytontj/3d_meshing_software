@@ -19,6 +19,7 @@ from turntable_mesh.mesh_cleanup import (
     export_fused_point_cloud_stl,
     export_solidworks_stl,
 )
+from turntable_mesh.solidify import SolidOptions, make_solid
 
 
 @unittest.skipUnless(importlib.util.find_spec("pymeshlab"), "PyMeshLab is not installed")
@@ -38,7 +39,7 @@ class MeshCleanupTests(unittest.TestCase):
         self.assertEqual(path.stat().st_size, 84 + 50 * faces)
         return faces
 
-    def test_large_dirty_mesh_is_reduced_and_source_preserved(self):
+    def test_large_mesh_direct_export_preserves_source(self):
         import pymeshlab
 
         ms = pymeshlab.MeshSet()
@@ -52,30 +53,30 @@ class MeshCleanupTests(unittest.TestCase):
         ms.save_current_mesh(str(source))
         original_hash = hashlib.sha256(source.read_bytes()).digest()
         progress = []
-        exports = export_solidworks_stl(source, progress.append)
+        exports = export_solidworks_stl(source, progress.append, run_cleanup=False)
         self.assertEqual(exports.direct, self.folder / "solidworks_direct.stl")
-        self.assertEqual(exports.cleaned, self.folder / "solidworks_ready.stl")
+        self.assertIsNone(exports.cleaned)
         self.assert_binary_stl(exports.direct, max_faces=None)
-        self.assert_binary_stl(exports.cleaned)
         self.assertEqual(hashlib.sha256(source.read_bytes()).digest(), original_hash)
-        ms.load_new_mesh(str(exports.cleaned))
-        self.assertGreater(ms.current_mesh().face_number(), 0)
-        self.assertTrue(any("Final manifold repair" in line for line in progress))
+        self.assertTrue(any("open mesh" in line for line in progress))
         self.assertIn("STL saved:", (self.folder / "mesh_cleanup.log").read_text(encoding="utf-8"))
 
-    def test_small_mesh_skips_decimation(self):
+    def test_small_mesh_can_build_watertight_solid(self):
         import pymeshlab
 
         ms = pymeshlab.MeshSet()
         ms.create_sphere(subdiv=1)
-        count = ms.current_mesh().face_number()
         source = self.folder / "small.ply"
         ms.save_current_mesh(str(source))
-        progress = []
-        exports = export_solidworks_stl(source, progress.append)
-        self.assertEqual(self.assert_binary_stl(exports.direct), count)
-        self.assertEqual(self.assert_binary_stl(exports.cleaned), count)
-        self.assertTrue(any("skipping decimation" in line for line in progress))
+        result = make_solid(
+            source,
+            self.folder / "small_solid.stl",
+            lambda message: None,
+            SolidOptions(resolution=32, target_faces=500, flat_base=False, smooth_iterations=1),
+        )
+        self.assert_binary_stl(result.stl, max_faces=500)
+        self.assertTrue(result.report.is_file())
+        self.assertEqual(result.faces, 500)
 
     def test_cleanup_can_be_skipped_while_direct_stl_is_created(self):
         import pymeshlab
@@ -108,7 +109,7 @@ class MeshCleanupTests(unittest.TestCase):
         source.write_text("not a PLY mesh", encoding="utf-8")
         destination = self.folder / "solidworks_ready.stl"
         destination.write_bytes(b"previous export")
-        with self.assertRaisesRegex(RuntimeError, "Mesh cleanup failed"):
+        with self.assertRaisesRegex(RuntimeError, "STL export failed"):
             export_solidworks_stl(source, lambda message: None)
         self.assertEqual(destination.read_bytes(), b"previous export")
         self.assertIn("ERROR:", (self.folder / "mesh_cleanup.log").read_text(encoding="utf-8"))
@@ -187,14 +188,20 @@ class PackagedCleanupTests(unittest.TestCase):
         with patch.object(sys, "executable", "TurntableMesh.exe"), patch.object(sys, "frozen", True, create=True):
             self.assertEqual(
                 _cleanup_command(mesh, True),
-                ["TurntableMesh.exe", "--cleanup", "input.ply"],
+                [
+                    "TurntableMesh.exe", "--cleanup", "input.ply",
+                    "--resolution", "300", "--target-faces", "50000",
+                ],
             )
 
     def test_packaged_direct_only_cleanup_command_skips_cleanup(self):
         with patch.object(sys, "executable", "TurntableMesh.exe"), patch.object(sys, "frozen", True, create=True):
             self.assertEqual(
                 _cleanup_command(Path("input.ply"), False),
-                ["TurntableMesh.exe", "--cleanup", "input.ply", "--skip-cleanup"],
+                [
+                    "TurntableMesh.exe", "--cleanup", "input.ply", "--skip-cleanup",
+                    "--resolution", "300", "--target-faces", "50000",
+                ],
             )
 
 

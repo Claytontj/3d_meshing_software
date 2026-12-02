@@ -1,5 +1,6 @@
 """Small Tk desktop interface for preparing masks and running COLMAP."""
 
+import math
 import os
 import queue
 import sys
@@ -21,6 +22,10 @@ from .pipeline import (
     prepare_object_masks,
     run_colmap,
 )
+from .solidify import SolidOptions
+
+# Voxels along the object's longest side for each "Detail" choice of the solid STL.
+DETAIL_RESOLUTION = {"Draft": 200, "Standard": 300, "Fine": 400}
 
 
 class CropSelector(tk.Toplevel):
@@ -276,7 +281,7 @@ class MeshApp(tk.Tk):
         self.run_button = ttk.Button(controls, text="2. Run COLMAP", command=self._run, state="disabled")
         self.run_button.pack(side="right", padx=3)
 
-        editor = ttk.LabelFrame(self, text="Object mask editor — left drag paints selected mode; right drag erases")
+        editor = ttk.LabelFrame(self, text="Object mask editor â€” left drag paints selected mode; right drag erases")
         editor.pack(fill="both", expand=True, padx=10, pady=8)
         toolbar = ttk.Frame(editor)
         toolbar.pack(fill="x")
@@ -314,9 +319,25 @@ class MeshApp(tk.Tk):
         )
         self.fused_export_button.pack(side="left", padx=(8, 0))
         self.cleanup_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(export, text="Also create cleaned STL", variable=self.cleanup_var).pack(side="left", padx=8)
+        ttk.Checkbutton(export, text="Also create watertight solid STL", variable=self.cleanup_var).pack(side="left", padx=8)
         self.stl_var = tk.StringVar(value="STL: choose a surface mesh or reconstruct one from the fused cloud")
         ttk.Label(export, textvariable=self.stl_var, wraplength=700).pack(side="left", padx=10)
+        solid = ttk.Frame(self)
+        solid.pack(fill="x", padx=10)
+        ttk.Label(solid, text="Solid STL:  real height (mm)").pack(side="left")
+        self.height_var = tk.StringVar(value="")
+        ttk.Entry(solid, textvariable=self.height_var, width=9).pack(side="left", padx=(4, 2))
+        ttk.Label(solid, text="(blank keeps COLMAP units)").pack(side="left", padx=(0, 12))
+        self.flat_base_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            solid, text="Flat base (close the unseen bottom)", variable=self.flat_base_var
+        ).pack(side="left", padx=(0, 12))
+        ttk.Label(solid, text="Detail").pack(side="left")
+        self.detail_var = tk.StringVar(value="Standard")
+        ttk.Combobox(
+            solid, textvariable=self.detail_var, values=tuple(DETAIL_RESOLUTION),
+            state="readonly", width=10,
+        ).pack(side="left", padx=4)
         log_frame = ttk.LabelFrame(self, text="Progress and COLMAP commands")
         log_frame.pack(fill="both", padx=10, pady=8)
         self.log_text = tk.Text(log_frame, height=9, wrap="word", state="disabled")
@@ -494,8 +515,29 @@ class MeshApp(tk.Tk):
 
         self._start_worker(work)
 
+    def _solid_options(self) -> SolidOptions | None:
+        """Read the solid STL settings, or show an error and return None."""
+        text = self.height_var.get().strip()
+        height = None
+        if text:
+            try:
+                height = float(text)
+            except ValueError:
+                height = math.nan
+            if not math.isfinite(height) or height <= 0:
+                messagebox.showerror("Solid STL", "Real height must be a positive number of millimetres, or blank.")
+                return None
+        return SolidOptions(
+            resolution=DETAIL_RESOLUTION.get(self.detail_var.get(), SolidOptions.resolution),
+            flat_base=self.flat_base_var.get(),
+            height_mm=height,
+        )
+
     def _export_stl(self) -> None:
         if self.busy:
+            return
+        options = self._solid_options()
+        if options is None:
             return
         mesh = self.mesh_path
         if mesh is None:
@@ -507,9 +549,9 @@ class MeshApp(tk.Tk):
                 return
             mesh = Path(selected)
         if self.cleanup_var.get():
-            self._log(f"Exporting direct STL and optional cleaned STL: {mesh}")
+            self._log(f"Exporting direct STL and watertight solid STL: {mesh}")
         else:
-            self._log(f"Exporting direct STL without cleanup: {mesh}")
+            self._log(f"Exporting direct STL only: {mesh}")
         self.stl_path = None
         self.direct_stl_path = None
         self.stl_var.set("STL: exporting...")
@@ -517,7 +559,9 @@ class MeshApp(tk.Tk):
 
         def work() -> None:
             try:
-                exports = export_solidworks_stl(mesh, self._log_from_worker, run_cleanup=run_cleanup)
+                exports = export_solidworks_stl(
+                    mesh, self._log_from_worker, run_cleanup=run_cleanup, options=options
+                )
                 self.events.put(("exported", exports))
             except Exception as error:
                 self.events.put(("export_error", error))
@@ -526,6 +570,9 @@ class MeshApp(tk.Tk):
 
     def _export_fused_stl(self) -> None:
         if self.busy:
+            return
+        options = self._solid_options()
+        if options is None:
             return
         point_cloud = self.fused_path
         if point_cloud is None:
@@ -545,7 +592,7 @@ class MeshApp(tk.Tk):
         def work() -> None:
             try:
                 exports = export_fused_point_cloud_stl(
-                    point_cloud, self._log_from_worker, run_cleanup=run_cleanup
+                    point_cloud, self._log_from_worker, run_cleanup=run_cleanup, options=options
                 )
                 self.events.put(("fused_exported", exports))
             except Exception as error:
@@ -663,10 +710,17 @@ class MeshApp(tk.Tk):
                     self.prepare_button.configure(state="normal")
                     if exports.cleaned:
                         self.stl_var.set(
-                            f"Direct STL: {exports.direct}\nCleaned STL: {exports.cleaned}"
+                            f"Direct STL: {exports.direct}\nSolid STL (SOLIDWORKS): {exports.cleaned}"
                         )
                     else:
-                        self.stl_var.set(f"Direct STL: {exports.direct}\nCleaned STL: not created")
+                        self.stl_var.set(f"Direct STL: {exports.direct}\nSolid STL: not created (see log)")
+                    if exports.report is not None:
+                        try:
+                            for line in exports.report.read_text(encoding="utf-8").splitlines():
+                                if line.strip() and not line.startswith("="):
+                                    self._log(line)
+                        except OSError:
+                            pass
                     self._update_run_button()
                 elif kind in ("error", "export_error"):
                     if kind == "export_error":
@@ -692,3 +746,5 @@ class MeshApp(tk.Tk):
 
 def launch(config_path: Path) -> None:
     MeshApp(config_path).mainloop()
+
+
