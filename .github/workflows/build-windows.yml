@@ -35,7 +35,7 @@ jobs:
       - name: Build application executable
         shell: pwsh
         run: |
-          pyinstaller --noconfirm --clean --windowed `
+          pyinstaller --noconfirm --clean --console `
             --name TurntableMesh `
             --paths src `
             --collect-all pymeshlab `
@@ -69,6 +69,7 @@ jobs:
         shell: pwsh
         run: |
           Copy-Item config.toml dist\TurntableMesh\config.toml -Force
+          Copy-Item run_turntable_mesh.bat dist\TurntableMesh\run_turntable_mesh.bat -Force
 
       - name: Create distributable ZIP
         shell: pwsh

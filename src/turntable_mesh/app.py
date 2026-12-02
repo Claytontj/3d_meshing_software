@@ -2,6 +2,7 @@
 
 import os
 import queue
+import sys
 import threading
 import tkinter as tk
 from pathlib import Path
@@ -12,7 +13,7 @@ import numpy as np
 from PIL import Image, ImageTk
 
 from .config import Config, load_config, save_config
-from .mesh_cleanup import StlExports, export_solidworks_stl
+from .mesh_cleanup import StlExports, export_fused_point_cloud_stl, export_solidworks_stl
 from .pipeline import (
     collect_mesh_output,
     extract_frames,
@@ -224,6 +225,7 @@ class MeshApp(tk.Tk):
         self.busy = False
         self.selected_video = False
         self.run_started = False
+        self.fused_path: Path | None = None
         self.mesh_path: Path | None = None
         self.direct_stl_path: Path | None = None
         self.stl_path: Path | None = None
@@ -300,16 +302,20 @@ class MeshApp(tk.Tk):
 
         result = ttk.Frame(self)
         result.pack(fill="x", padx=10)
-        self.result_var = tk.StringVar(value="Mesh: waiting for a video")
+        self.result_var = tk.StringVar(value="Fused cloud and surface mesh: waiting for a video")
         ttk.Label(result, textvariable=self.result_var).pack(side="left", fill="x", expand=True)
         ttk.Button(result, text="Open output folder", command=self._open_output).pack(side="right")
         export = ttk.Frame(self)
         export.pack(fill="x", padx=10, pady=4)
-        self.export_button = ttk.Button(export, text="3. Export STL files", command=self._export_stl)
+        self.export_button = ttk.Button(export, text="3. STL from surface mesh", command=self._export_stl)
         self.export_button.pack(side="left")
+        self.fused_export_button = ttk.Button(
+            export, text="3a. STL from fused cloud", command=self._export_fused_stl
+        )
+        self.fused_export_button.pack(side="left", padx=(8, 0))
         self.cleanup_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(export, text="Also create cleaned STL", variable=self.cleanup_var).pack(side="left", padx=8)
-        self.stl_var = tk.StringVar(value="STL: use the current mesh, or choose a saved PLY")
+        self.stl_var = tk.StringVar(value="STL: choose a surface mesh or reconstruct one from the fused cloud")
         ttk.Label(export, textvariable=self.stl_var, wraplength=700).pack(side="left", padx=10)
         log_frame = ttk.LabelFrame(self, text="Progress and COLMAP commands")
         log_frame.pack(fill="both", padx=10, pady=8)
@@ -346,6 +352,7 @@ class MeshApp(tk.Tk):
             self.workspace = None
             self.prepared_config = None
             self.run_started = False
+            self.fused_path = None
             self.mesh_path = None
             self.direct_stl_path = None
             self.stl_path = None
@@ -353,7 +360,7 @@ class MeshApp(tk.Tk):
             self.current_image = None
             self.current_mask = None
             self.reviewed_var.set(False)
-            self.result_var.set("Mesh: waiting for mask preparation")
+            self.result_var.set("Fused cloud and surface mesh: waiting for mask preparation")
             self._render()
             self._update_run_button()
             self._log(f"Selected video: {path}")
@@ -436,6 +443,7 @@ class MeshApp(tk.Tk):
         self.frames = []
         self.masks = []
         self.run_started = False
+        self.fused_path = None
         self.mesh_path = None
         self.direct_stl_path = None
         self.stl_path = None
@@ -516,10 +524,40 @@ class MeshApp(tk.Tk):
 
         self._start_worker(work)
 
+    def _export_fused_stl(self) -> None:
+        if self.busy:
+            return
+        point_cloud = self.fused_path
+        if point_cloud is None:
+            selected = filedialog.askopenfilename(
+                title="Choose COLMAP's fused point cloud",
+                filetypes=[("PLY point clouds", "*.ply")],
+            )
+            if not selected:
+                return
+            point_cloud = Path(selected)
+        self._log(f"Reconstructing an STL surface from the fused point cloud: {point_cloud}")
+        self.stl_path = None
+        self.direct_stl_path = None
+        self.stl_var.set("Fused STL: reconstructing surface...")
+        run_cleanup = self.cleanup_var.get()
+
+        def work() -> None:
+            try:
+                exports = export_fused_point_cloud_stl(
+                    point_cloud, self._log_from_worker, run_cleanup=run_cleanup
+                )
+                self.events.put(("fused_exported", exports))
+            except Exception as error:
+                self.events.put(("export_error", error))
+
+        self._start_worker(work)
+
     def _update_run_button(self) -> None:
         ready = not self.busy and not self.run_started and bool(self.frames) and self.reviewed_var.get()
         self.run_button.configure(state="normal" if ready else "disabled")
         self.export_button.configure(state="disabled" if self.busy else "normal")
+        self.fused_export_button.configure(state="disabled" if self.busy else "normal")
 
     def _show_frame(self, index: int) -> None:
         if not 0 <= index < len(self.frames):
@@ -580,6 +618,12 @@ class MeshApp(tk.Tk):
         return True
 
     def _log(self, message: str) -> None:
+        try:
+            if sys.stdout is not None:
+                print(message, flush=True)
+        except (OSError, ValueError):
+            # A windowed/frozen build or a closed terminal may not have usable stdout.
+            pass
         self.log_text.configure(state="normal")
         self.log_text.insert("end", message + "\n")
         self.log_text.see("end")
@@ -603,11 +647,14 @@ class MeshApp(tk.Tk):
                     self._log("Review and edit each mask, then check the review box.")
                 elif kind == "finished":
                     self.mesh_path = payload  # type: ignore[assignment]
+                    self.fused_path = self.mesh_path.parent / "object_fused.ply"
                     self.busy = False
                     self.prepare_button.configure(state="normal")
-                    self.result_var.set(f"Mesh: {self.mesh_path}")
+                    self.result_var.set(
+                        f"Fused point cloud: {self.fused_path}\nSurface mesh: {self.mesh_path}"
+                    )
                     self._update_run_button()
-                elif kind == "exported":
+                elif kind in ("exported", "fused_exported"):
                     exports = payload  # type: ignore[assignment]
                     assert isinstance(exports, StlExports)
                     self.direct_stl_path = exports.direct

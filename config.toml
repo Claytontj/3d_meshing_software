@@ -1,12 +1,12 @@
 [input]
-video_path = ""
-background_image = "" # optional empty turntable/background image, ideally same framing as the video
+video_path = "C:\\Users\\clayt\\Downloads\\short.MOV"
+background_image = ""
 frame_sampling_rate = 3.0
-crop = [0, 0, 0, 0] # x, y, width, height; zero width and height use full frame
+crop = [0, 672, 1067, 991] # x, y, width, height; zero width and height use full frame
 max_image_dimension = 1600
 
 [colmap]
-executable = "colmap\\COLMAP.bat"
+executable = "C:\\Users\\clayt\\Downloads\\Design\\Design_2\\code\\colmap-x64-windows-cuda\\COLMAP.bat"
 
 [output]
-folder = "outputs"
+folder = "C:\\Users\\clayt\\Downloads\\outputs_tests"

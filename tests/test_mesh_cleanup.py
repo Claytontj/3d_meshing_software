@@ -13,7 +13,12 @@ from unittest.mock import patch
 import numpy as np
 
 from turntable_mesh.app import MeshApp
-from turntable_mesh.mesh_cleanup import StlExports, _cleanup_command, export_solidworks_stl
+from turntable_mesh.mesh_cleanup import (
+    StlExports,
+    _cleanup_command,
+    export_fused_point_cloud_stl,
+    export_solidworks_stl,
+)
 
 
 @unittest.skipUnless(importlib.util.find_spec("pymeshlab"), "PyMeshLab is not installed")
@@ -84,6 +89,20 @@ class MeshCleanupTests(unittest.TestCase):
         self.assert_binary_stl(exports.direct)
         self.assertFalse((self.folder / "solidworks_ready.stl").exists())
 
+    def test_fused_point_cloud_is_reconstructed_to_separate_stl_names(self):
+        import pymeshlab
+
+        ms = pymeshlab.MeshSet()
+        ms.create_sphere_points(pointnum=1_000)
+        source = self.folder / "object_fused.ply"
+        ms.save_current_mesh(str(source))
+        progress = []
+        exports = export_fused_point_cloud_stl(source, progress.append, run_cleanup=False)
+        self.assertEqual(exports.direct, self.folder / "solidworks_fused_direct.stl")
+        self.assertIsNone(exports.cleaned)
+        self.assert_binary_stl(exports.direct)
+        self.assertTrue(any("reconstructing a surface" in line for line in progress))
+
     def test_invalid_mesh_reports_failure_and_preserves_existing_export(self):
         source = self.folder / "broken.ply"
         source.write_text("not a PLY mesh", encoding="utf-8")
@@ -125,6 +144,15 @@ class ExportInterfaceTests(unittest.TestCase):
                 self.app._export_stl()
         worker.assert_not_called()
 
+    def test_fused_export_uses_current_fused_cloud(self):
+        self.app.fused_path = Path("object_fused.ply")
+        result = StlExports(Path("solidworks_fused_direct.stl"), None)
+        with patch("turntable_mesh.app.export_fused_point_cloud_stl", return_value=result) as exporter:
+            with patch.object(self.app, "_start_worker", side_effect=lambda work: work()):
+                self.app._export_fused_stl()
+        self.assertEqual(exporter.call_args.args[0], self.app.fused_path)
+        self.assertEqual(self.app.events.get_nowait(), ("fused_exported", result))
+
     def test_saved_mesh_selection_is_exported(self):
         selected = str(Path.cwd() / "previous.ply")
         with patch("turntable_mesh.app.filedialog.askopenfilename", return_value=selected):
@@ -146,6 +174,11 @@ class ExportInterfaceTests(unittest.TestCase):
         self.assertIn("export failed", self.app.stl_var.get())
         with self.assertRaises(queue.Empty):
             self.app.events.get_nowait()
+
+    def test_log_is_mirrored_to_terminal(self):
+        with patch("builtins.print") as printer:
+            self.app._log("visible progress")
+        printer.assert_called_once_with("visible progress", flush=True)
 
 
 class PackagedCleanupTests(unittest.TestCase):

@@ -1,6 +1,7 @@
 """Clean a reconstructed mesh and export binary STL in an isolated process."""
 
 import argparse
+import os
 import subprocess
 import sys
 import tempfile
@@ -95,13 +96,21 @@ def clean_mesh(mesh: Path, destination: Path, log: Callable[[str], None]) -> Pat
     return destination
 
 
-def export_stl_versions(mesh: Path, log: Callable[[str], None], run_cleanup: bool = True) -> StlExports:
+def export_stl_versions(
+    mesh: Path,
+    log: Callable[[str], None],
+    run_cleanup: bool = True,
+    output_stem: str = "solidworks",
+    output_folder: Path | None = None,
+) -> StlExports:
     """Create a direct STL and optionally a separate cleaned STL."""
     mesh = mesh.resolve()
     if not mesh.is_file():
         raise FileNotFoundError(f"Mesh not found: {mesh}")
-    direct = mesh.parent / "solidworks_direct.stl"
-    cleaned = mesh.parent / "solidworks_ready.stl"
+    destination_folder = (output_folder or mesh.parent).resolve()
+    destination_folder.mkdir(parents=True, exist_ok=True)
+    direct = destination_folder / f"{output_stem}_direct.stl"
+    cleaned = destination_folder / f"{output_stem}_ready.stl"
     _export_direct_stl(mesh, direct, log)
     if not run_cleanup:
         log("Optional cleanup skipped; direct STL is ready for SolidWorks.")
@@ -113,6 +122,60 @@ def export_stl_versions(mesh: Path, log: Callable[[str], None], run_cleanup: boo
         log(f"Direct STL remains available: {direct}")
         return StlExports(direct=direct, cleaned=None)
     return StlExports(direct=direct, cleaned=cleaned)
+
+
+def export_fused_point_cloud_stl(
+    point_cloud: Path,
+    log: Callable[[str], None],
+    run_cleanup: bool = True,
+) -> StlExports:
+    """Reconstruct a surface from COLMAP's fused point cloud and export STL files.
+
+    ``object_fused.ply`` is intentionally a point cloud, so it has no triangle
+    faces and cannot be written directly as STL.  This creates a temporary
+    screened-Poisson surface from that cloud, then exports the two SolidWorks
+    variants beside the original fused PLY.
+    """
+    point_cloud = point_cloud.resolve()
+    if not point_cloud.is_file():
+        raise FileNotFoundError(f"Fused point cloud not found: {point_cloud}")
+
+    log(f"Fused STL: loading point cloud: {point_cloud}")
+    ms = _load_mesh(point_cloud)
+    current = ms.current_mesh()
+    log(f"Fused cloud loaded! Vertices: {current.vertex_number():,}, Faces: {current.face_number():,}")
+    if current.vertex_number() == 0:
+        raise ValueError("The fused point cloud has no vertices.")
+    if current.face_number() > 0:
+        raise ValueError(
+            "The selected fused file already has faces; use the regular mesh STL export instead."
+        )
+
+    log("Fused STL: estimating point-cloud normals...")
+    ms.compute_normal_for_point_clouds(k=16, smoothiter=2)
+    threads = max(1, min(os.cpu_count() or 1, 8))
+    log(f"Fused STL: reconstructing a surface with screened Poisson ({threads} threads)...")
+    ms.generate_surface_reconstruction_screened_poisson(
+        depth=8,
+        samplespernode=1.5,
+        preclean=True,
+        threads=threads,
+    )
+    surface = ms.current_mesh()
+    log(f"Fused surface created! Vertices: {surface.vertex_number():,}, Faces: {surface.face_number():,}")
+    if surface.face_number() == 0:
+        raise ValueError("Surface reconstruction from the fused point cloud produced no faces.")
+
+    with tempfile.TemporaryDirectory(prefix="fused_surface_", dir=point_cloud.parent) as staging:
+        temporary_surface = Path(staging) / "fused_surface.ply"
+        ms.save_current_mesh(str(temporary_surface))
+        return export_stl_versions(
+            temporary_surface,
+            log,
+            run_cleanup=run_cleanup,
+            output_stem="solidworks_fused",
+            output_folder=point_cloud.parent,
+        )
 
 
 def _cleanup_command(mesh: Path, run_cleanup: bool) -> list[str]:
