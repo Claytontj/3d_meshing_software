@@ -30,7 +30,7 @@ $env:PYTHONPATH = "src"
 python -m turntable_mesh --config config.toml
 ```
 
-`config.toml` holds the video path, optional empty-turntable/background image, frames per second, fixed crop `[x, y, width, height]`, maximum frame dimension, COLMAP launcher, and output folder. A crop width and height of zero use the whole frame. The optional background image should show the same camera, turntable, lighting, and framing with the object removed. When a crop is selected, the background image must be large enough for that same crop; the program applies the crop and resize to both images before masking. The desktop form lets you edit and save these settings. Relative paths are resolved from the config file's folder. No video or background image is selected by default.
+`config.toml` holds the video path, optional empty-turntable/background image, frames per second, fixed crop `[x, y, width, height]`, maximum frame dimension, COLMAP launcher, and output folder. The repository and release configuration uses portable defaults: no video or background is selected, COLMAP is expected at `colmap/COLMAP.bat`, and output is written to `outputs` beside the application. A crop width and height of zero use the whole frame. The optional background image should show the same camera, turntable, lighting, and framing with the object removed. When a crop is selected, the background image must be large enough for that same crop; the program applies the crop and resize to both images before masking. The desktop form lets you edit and save these settings. Relative paths are resolved from the config file's folder.
 
 ## Workflow
 
